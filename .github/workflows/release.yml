@@ -111,6 +111,12 @@ on:
         type: boolean
         required: false
         default: false
+      stage-flatpak-oci:
+        description: >-
+          Build the Flatpak OCI layout and stage it with its signable manifest without pushing
+          tags to any registry. Requires a non-publishing run.
+        type: boolean
+        default: false
       dry-run:
         description: >-
           Build and check without releasing: no signing, no `release` environment, no macOS (its
@@ -129,6 +135,17 @@ on:
         type: boolean
         required: false
         default: false
+      codegen-units:
+        description: >-
+          Codegen units for every release compile (macOS, Windows, Linux, riscv64, FreeBSD, web and
+          server), set as CARGO_PROFILE_RELEASE_CODEGEN_UNITS. It overrides [profile.release] for
+          every crate unless the app sets a per-package release override, and keeps the app's LTO
+          setting. Empty keeps the app's own setting, except on FreeBSD, which builds with 16 unless
+          this is set; a value here replaces that 16. Anything other than a whole number from 1 to
+          4294967295 fails the build jobs.
+        type: string
+        required: false
+        default: ""
 
     secrets:
       APPLE_CERTIFICATE:
@@ -259,6 +276,11 @@ jobs:
       # The `release` environment holds the signing keys and also trusts refs/heads/nightly-signer (the
       # nightly signer's branch). A stable build binds it only on refs/heads/release (see each job's
       # `environment:`), and a real (non-dry) stable run anywhere else stops here, before any build.
+      - name: Refuse publication or frozen promotion in staging mode
+        if: inputs.stage-flatpak-oci && (inputs.publish || inputs.photocraft-024-draft-id != '' || inputs.photocraft-024-publish)
+        run: |
+          echo "::error::staging the OCI layout is incompatible with automatic publication or the frozen PhotoCraft release path"
+          exit 1
       - name: Stable releases run only on refs/heads/release
         # Expression `==` ignores case, so the exact ref check is done in the shell, for every real run.
         if: ${{ !inputs.dry-run }}
@@ -349,6 +371,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-macos-${{ matrix.target }}
@@ -448,6 +473,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-macos-universal
@@ -619,6 +647,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-windows-${{ matrix.arch }}
@@ -727,6 +758,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-linux-${{ matrix.arch }}
@@ -871,8 +905,33 @@ jobs:
           tarball="${tarballs[0]}"
           packaging/linux/flatpak-bundle.sh "$tarball"
           printf 'tarball=%s\n' "$tarball" >> "$GITHUB_OUTPUT"
+      - name: Stage Flatpak OCI layout without registry access
+        if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run && inputs.stage-flatpak-oci) }}
+        env:
+          TARBALL: ${{ steps.flatpak_bundle.outputs.tarball }}
+        run: |
+          base="$(basename "$TARBALL" .tar.gz)"
+          layout="dist/release/$base-oci"
+          # No --push, registry credentials or registry operations in staging mode.
+          packaging/linux/flatpak-oci.sh "$TARBALL"
+          if [ ! -f "$layout/index.json" ]; then
+            echo "::error::packaging/linux/flatpak-oci.sh did not write the OCI layout $layout"
+            exit 1
+          fi
+          skopeo inspect --raw "oci:$layout" >"dist/release/$base.oci-manifest.json"
+          test -s "dist/release/$base.oci-manifest.json"
+          tar -C dist/release -cf "dist/release/$base.oci-layout.tar" "$base-oci"
+      - name: Upload staged Flatpak OCI layout
+        if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run && inputs.stage-flatpak-oci) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Keep the layout out of the release-* collection; the manifest is signed below.
+          name: staged-flatpak-oci-${{ matrix.arch }}
+          compression-level: 0
+          path: dist/release/*.oci-layout.tar
+          if-no-files-found: error
       - name: Publish Flatpak OCI layout to GHCR and Docker Hub
-        if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run) }}
+        if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run && !inputs.stage-flatpak-oci) }}
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
           ARCH: ${{ matrix.arch }}
@@ -1010,8 +1069,9 @@ jobs:
       # FreeBSD only: the 12 GB guest OOM-kills the final ThinLTO link of large apps at the
       # apps' codegen-units=1 (photocraft: ARC 0.4 GB, "failed to reclaim memory"). 16 codegen
       # units keeps LTO thin and cuts peak link memory; it overrides [profile.release] for
-      # every crate unless an app sets a per-package release override.
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      # every crate unless an app sets a per-package release override. The codegen-units input,
+      # when set, replaces the 16; the "Release codegen units" step checks it before the VM starts.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.codegen-units || 16 }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
@@ -1037,6 +1097,9 @@ jobs:
               exit 1
               ;;
           esac
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1273,7 +1336,7 @@ jobs:
           # Only what changes the FreeBSD build. Not toJSON(inputs): contributors-artifact names
           # this run (contributor-snapshot-<run id>-<attempt>), so no later run could restore the
           # entry, and dry-run must share it, so that a dry run restores the release's cache (it saves none).
-          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release)) }}
+          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3},"codegen-units":{4}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release), toJSON(inputs.codegen-units)) }}
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/release.yml') }}
       # Ends 40 minutes before the job's 300, which leaves time to stop the guest build and
@@ -1398,7 +1461,7 @@ jobs:
           # Only what changes the FreeBSD build. Not toJSON(inputs): contributors-artifact names
           # this run (contributor-snapshot-<run id>-<attempt>), so no later run could restore the
           # entry, and dry-run must share it, so that a dry run restores the release's cache (it saves none).
-          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release)) }}
+          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3},"codegen-units":{4}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release), toJSON(inputs.codegen-units)) }}
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/release.yml') }}
           key: ${{ steps.cargo-cache.outputs.key }}
@@ -1477,6 +1540,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-web
@@ -1570,6 +1636,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-linux-riscv64
@@ -1671,6 +1740,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-server-${{ matrix.arch }}
