@@ -376,8 +376,10 @@ jobs:
 Builds and runs workspace tests inside a FreeBSD 15 VM on a Linux runner.
 Pull requests default to `x86_64`; pushes, schedules and manual runs retain both
 `x86_64` and `aarch64`. Both boot a KVM-accelerated x86_64 VM; `aarch64` is
-cross-compiled in it with stable Rust (the standard library comes from FreeBSD's
-aarch64 `lang/rust` package, against an arm64 sysroot built from `base.txz`). Its
+cross-compiled in it with the rustup toolchain that `rust-toolchain.toml` names, or
+stable (rustup installs that release's `aarch64-unknown-freebsd` standard library,
+and C code links against an arm64 sysroot built from `base.txz`). rustup publishes
+that standard library from Rust 1.98.0 on, so a pinned toolchain must be 1.98.0 or later. Its
 tests are built but not run, and its package check is skipped.
 
 The release workflow builds FreeBSD for `freebsd-architectures`, which defaults to
@@ -385,9 +387,57 @@ The release workflow builds FreeBSD for `freebsd-architectures`, which defaults 
 `packaging/freebsd/package.sh` must build with `CARGO_BUILD_TARGET`, read binaries
 from `$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release` and name its archive
 `*-freebsd-<arch>.tar.gz` for each listed architecture: the guest's `uname -m` is
-always `amd64`. The release job fails if an archive does not match its matrix
+always `amd64`. On FreeBSD 15.1 a release also needs the version in the name,
+`<app>-<version>-freebsd-<arch>.tar.gz` (for example `loopcraft-0.1.1-freebsd-x86_64.tar.gz`),
+because the native package takes its name and version from it; a name without
+`-<digits>.<digit>` after the app name, such as `v1.2.3`, fails the release job. The release job fails if an archive does not match its matrix
 architecture. Apps without a `package.sh` use the built-in packager, which already
 handles the cross target.
+
+FreeBSD 15.1 releases include a native `.pkg` beside each architecture’s `.tar.gz`.
+Both contain the same application build. The native package installs under
+`/usr/local` and records the ports packages that supply its linked libraries.
+The packager reads the archive's layout as follows. A single top-level directory
+is stripped unless it is named `bin`, and the rest is installed under `/usr/local`.
+If the result has a `bin/` directory, the tree is kept as it is. Otherwise it is
+a flat archive: only `<app>`, `<app>-cli`, `*.desktop` files and `icons` are placed
+in `bin`, `share/applications` and `share/icons`. Top-level `share`, `lib`,
+`libexec`, `etc` and `include` directories are kept where they are. Documentation
+and license files go in `share/doc/<app>`, including the `LICENSES/` directory.
+File names must match in full, ignoring case. The base name is `README`,
+`LICENSE`, `LICENCE`, `NOTICE`, `ATTRIBUTION`, `ATTRIBUTIONS`, `COPYING`,
+`CHANGELOG`, `CHANGES`, `AUTHORS`, `CREDITS`, `THIRD-PARTY` or `THIRD_PARTY`.
+An optional qualifier starts with a hyphen or underscore followed by LICENSE,
+LICENCE, LICENSES, LICENCES, NOTICE, NOTICES, MIT, APACHE, BSD, GPL, LGPL,
+AGPL, MPL, ISC, ZLIB, CC0, OFL, BSL, UNLICENSE or a digit. It can include
+letters, digits, underscores, plus signs, hyphens and dotted version numbers.
+The optional extension is `.txt`, `.md`, `.markdown`, `.rst`, `.adoc`, `.htm`,
+`.html` or `.pdf`. For example, `LICENSE_APACHE-2.0.txt` is accepted;
+`README-notes.md` and `LICENSE-MIT.sh` are rejected. Any other top-level entry, such as a helper binary, makes the
+job fail with "unrecognized flat archive entry". For additional helper binaries,
+data or symlinks, supply the installed layout with a top-level `bin/` directory.
+An archive that nests its tree as `usr/local/bin/<app>` is not unpacked into the
+prefix and fails with "unrecognized flat archive entry: usr" (or `local`); put
+`bin/` at the archive's top level instead.
+To declare additional runtime packages, such as a sound server or a library
+loaded with `dlopen`, list their FreeBSD package names in
+`packaging/freebsd/runtime-deps`, separated by whitespace. The packager also looks up declared packages in the target FreeBSD repository
+when they are absent from the guest or ARM64 build cache.
+With the runtime dependencies installed, use `pkg add ./<asset>.pkg` to install
+the downloaded package and `pkg delete <name>` to remove it. The optional
+x86_64 package check also builds and inspects the native package, except for a
+validated tarball whose name has no version: the check accepts it, prints a message
+and builds no package, whereas a release fails on such a name.
+
+The shared nightly producer builds both FreeBSD formats whenever it builds the
+Linux OpenPGP target. Both architectures are available as Actions artifacts.
+Existing callers can remove the deprecated `freebsd-packages` input.
+The shared signing workflow publishes both FreeBSD formats to GitHub Releases
+for every app with the Linux OpenPGP signing target. The existing OpenPGP
+signer verifies same-run provenance and signs both the FreeBSD tarball and the
+native package for amd64 and arm64. Each download has a detached `.asc`
+signature and a checksum in the release. The native nightly installs the
+`<app>-nightly` command and uses the app's nightly profile.
 
 The optional `architectures` input overrides the check matrix with a JSON array,
 for example `'["aarch64"]'` for a dedicated ARM check or
@@ -399,7 +449,9 @@ or explicitly request both architectures until that policy is approved. Main/rel
 manual runs keep their existing full coverage.
 
 Both this workflow and the FreeBSD jobs in `release.yml` cache Cargo registry/git
-data and compiled targets through `actions/freebsd-cargo-cache`. The VM starts
+data and compiled targets through `actions/freebsd-cargo-cache`. The exception is a
+signed nightly build (`nightly-app` set): it disables the VM cache, skips the cache
+restore and so never saves one. The VM starts
 first; the action fingerprints its actual Rust compiler, FreeBSD kernel/userland,
 architecture and installed package versions. Inputs (including font refs and
 feature/test options), manifests, lockfiles, build scripts, Cargo configuration,
@@ -492,6 +544,33 @@ other commands; write each required test command on its own line.
 succeed, then requires at least one readable `*-freebsd-<arch>.tar.gz` in
 `dist/release` for each matrix architecture. Each archive is checked separately. The app's package script
 retains responsibility for its required binaries, metadata and licence files.
+
+With `run-package-check: true`, the `x86_64` job then checks the archives' shared libraries on a
+FreeBSD base system. It downloads the guest release's `base.txz`, checks it against the release's
+`MANIFEST`, extracts it into an empty root, and installs the packages listed in `runtime-packages`
+there with `pkg -r`. The check runs [`ldd`](https://man.freebsd.org/cgi/man.cgi?query=ldd&sektion=1) on
+regular ELF shared library files regardless of execute permission and on regular ELF executable
+files with execute permission. One annotation lists each missing library, the files that need it,
+and the package that holds it in the build guest ([`pkg which`](https://man.freebsd.org/cgi/man.cgi?query=pkg-which&sektion=8)),
+for example `libasound.so.2 (package alsa-lib)`. A separate annotation lists ELF executables whose
+libraries the check skipped because the files lack execute permission. With `runtime-library-check`
+set to `fail` (the default), either finding produces an error and fails the job. With `warn`, either
+finding produces a warning and allows the job to pass. The `off` setting skips the check.
+If the package contains ELF executables but none of its ELF files can be checked because those
+executables lack execute permission, the job fails in both `warn` and `fail` modes.
+In `warn` and `fail` mode, the job fails when the check itself cannot finish: a failed download or
+`MANIFEST` check, a failed package install, or a file that `ldd` cannot read.
+If the release mirror returns HTTP 404 for `MANIFEST`, the check downloads both `MANIFEST` and
+`base.txz` from [the FreeBSD archive](https://archive.freebsd.org/old-releases/amd64/amd64/).
+`runtime-packages` takes package names separated by whitespace, for example `alsa-lib gtk3`; any
+other word fails the job before the VM starts. `ldd` lists the libraries a binary links, not the
+ones it opens with `dlopen(3)` at run time.
+
+```yaml
+    with:
+      run-package-check: true
+      runtime-packages: alsa-lib
+```
 
 #### Caller Example:
 ```yaml
@@ -1255,6 +1334,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/checkout-craft-fonts`: Checks out `storytold/craft-fonts` at a designated ref.
 - `actions/checkout-craft-i18n`: Checks out `storytold/craft-i18n` at the caller's `craft-i18n.rev`, if any, and sets `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`.
 - `actions/resolve-version`: Slices version from `packaging/env.sh` and validates format.
+- `actions/freebsd-package`: Builds a `pkg(8)` package beside each FreeBSD 15.1 release tarball inside the FreeBSD guest (see `freebsd.yml`). Inputs: `arch` (`x86_64` or `aarch64`, required); `package-check` (default `false`; `true` lets a CI check accept a validated tarball whose name has no version, without building a package); `nightly-app`, `nightly-version` and `nightly-date` (empty by default; with `nightly-app` set it first builds the isolated nightly command and profile, and the package and tarball are copied to `.craft-nightly/output/`).
 - `actions/install-wix`: Installs WiX toolset and UI/Util extensions.
 - `actions/install-nfpm`: Installs `nfpm` with strict SHA256 checksum verification.
 - `actions/install-linux-deps`: Installs Linux system build libraries and nfpm.
