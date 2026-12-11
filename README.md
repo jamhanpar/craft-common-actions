@@ -146,6 +146,61 @@ of the script does with `--push`. When `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN
 (e.g. as organization secrets), the job dual-pushes the OCI layout to `docker.io/storytold/<app>`
 with the same version and stable architecture tags.
 
+With `stage-flatpak-oci: true` the release run pushes nothing: each Flatpak job builds the OCI layout,
+attaches its manifest to the draft (signed like the push path) and keeps the layout as the
+`staged-flatpak-oci-<version>-<arch>` artifact. `publish-flatpak-oci.yml` pushes those layouts once the
+release is published, so no `<version>-<arch>` tag appears and `stable-<arch>` does not move while
+the release is a draft. Call it from the app's release workflow on `release` `published` (every
+publication of a draft, prereleases included) and `released` (which also fires when a prerelease is
+promoted to a release; for a stable draft both fire, and the caller's concurrency group runs the
+second after the first, re-pushing the same digests) and on
+`workflow_dispatch` with the tag, and skip the build jobs for those events:
+
+```yaml
+on:
+  push:
+    branches: [release]
+  release:
+    types: [published, released]
+  workflow_dispatch:
+    inputs:
+      flatpak-oci-tag:
+        description: "Push the staged Flatpak OCI images of this published release, e.g. v1.2.3 (empty: build)"
+        type: string
+        default: ""
+jobs:
+  release:
+    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@main
+    with:
+      stage-flatpak-oci: true
+      # ...
+  flatpak-oci:
+    if: github.event_name == 'release' || inputs.flatpak-oci-tag != ''
+    # A called workflow cannot widen the caller's token.
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    uses: storytold/craft-common-actions/.github/workflows/publish-flatpak-oci.yml@main
+    with:
+      tag: ${{ github.event.release.tag_name || inputs.flatpak-oci-tag }}
+    secrets:
+      # Optional: also push to docker.io/storytold/<app>, as the release run does when given them.
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+```
+
+It refuses a draft, takes the layouts from the newest successful release-workflow run on the
+`release` branch at the tag's commit that staged them for that version (or the `run-id` input),
+waiting up to 40 minutes for a release run still building that commit, refuses a layout whose
+manifest is not the one the release signed, and pushes with `--preserve-digests`; only a published
+stable version that is the repository's latest release moves `stable-<arch>`, so retrying an older
+release never moves it back. A release published with the workflow's `GITHUB_TOKEN` (the `publish` input)
+fires no `release` event, which is why staging still refuses `publish`. The staged artifact
+expires with the repository's artifact retention (90 days by default): publish before then, or
+push to `release` again to rebuild the draft. An app that sets neither keeps pushing during the release run, as above.
+
 The key must sign without a passphrase. Keep the primary key offline and store only a signing
 subkey:
 
@@ -989,6 +1044,28 @@ when a changed file is
   `.cargo/`, `.config/`) or matches `select-paths`;
 - outside every workspace crate and not documentation (`*.md`, `docs/`, `LICENSE*`).
 
+With `select-inert-workflows: true`, a changed workflow that cannot run in the pull request is not
+build setup: a `.github/workflows/<name>.yml` (or `.yaml`) whose triggers, before and after the
+change, include none of `pull_request`, `pull_request_target`, `merge_group` and `workflow_call`,
+and that does not call `gate.yml`, such as a release, schedule, `workflow_dispatch` or `workflow_run`
+workflow. `select-inert-paths` names more files under `.github/` that no build or test reads, such
+as a signing policy. Such a file counts as documentation: it runs only the tests of the crates that
+declare a read of it (a crate that reads it must declare the read), and no `select-os` leg. In a
+workspace whose root is itself a package, that package owns `.github/`, so, as for documentation,
+an inert file also runs the root package's tests, and its `select-os` legs when it has platform
+code or depends on a crate that does. A workflow that cannot be read that way (not a regular
+file, over 256 KiB, not valid YAML, no readable triggers) stays build setup, and so does a path that
+matches `select-paths`. Every other change under `.github/` (actions, scripts, a workflow that runs
+on pull requests) still runs every leg, and pushes still run every leg. Both are off by default.
+
+```yaml
+    with:
+      select-os: '["windows-latest"]'
+      select-inert-workflows: true
+      select-inert-paths: |
+        .github/nightly-signing-policy.json
+```
+
 A pull request labelled `select-label` (`full-ci` by default) runs every leg. The label is read
 when the run starts: after adding it, push or re-run from a new event (a manual run of the
 branch) to get the other legs. Legs that are not selected don't appear in the checks; a platform
@@ -1403,7 +1480,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/gate-setup`: The setup a `gate.yml` job runs after its checkout: craft-fonts and craft-i18n, the caller's environment, Linux packages, the Rust toolchain and cargo tools, the dependency cache through `actions/rust-cache` (with `actions/restore-mtimes` for `cache-workspace-crates`), sccache, and the caller's setup command and its cache. It takes `gate.yml`'s inputs plus which parts a job needs; other workflows have no use for it.
 - `actions/main-ci-turn`: The wait `gate.yml` and `main-ci-turn.yml` run before main CI (see "Main CI turn" under `gate.yml`). Run it in a job named `main CI turn` on a GitHub-hosted runner, followed by a step named `Start main CI` with `if: steps.<id>.outputs.run == 'true'`; other runs read both names. Outputs `run` (`false` when superseded), `decision` and `reason`.
 - `actions/gate-run`: Runs one of `gate.yml`'s commands with bash; with `timeout-minutes`, GNU `timeout` stops the command after that many minutes, and the log lists the processes still running a minute before.
-- `actions/select-platforms`: The legs a pull request needs, for `gate.yml`'s `select-os` (see `gate.yml`); an app job that runs its own platform legs can call it after a `fetch-depth: 2` checkout and read its `os`, `platform` and `reason` outputs. With `select-tests: true` it also selects the tests: `tests` (`all`, `some` or `none`), `filter` (a nextest filterset) and `skip` (the members whose tests do not run). A pull request runs the tests of the crates that own a changed file, of the crates that declare a read of it, and of every crate that depends on those by any dependency kind; the build setup, `paths`, a crate's own `Cargo.toml` or a non-documentation file outside the crates (`docs` adds documentation globs) runs every test, and documentation outside the crates alone runs none unless a crate declares a read of it. A documentation file inside a crate's directory, such as its README, selects that crate like any other file in it. The step's log lists the skipped crates and the reason. With `shard-members` (one line per test shard, as `gate.yml` takes it) it also writes `shards`, a JSON array of the shards that run. Pass the filter to `cargo nextest run --workspace ... -E "$filter"`, so the build stays the whole workspace and only the run is narrowed. A crate whose build or tests read another crate's files declares them in its `Cargo.toml`:
+- `actions/select-platforms`: The legs a pull request needs, for `gate.yml`'s `select-os` (see `gate.yml`); an app job that runs its own platform legs can call it after a `fetch-depth: 2` checkout and read its `os`, `platform` and `reason` outputs. With `select-tests: true` it also selects the tests: `tests` (`all`, `some` or `none`), `filter` (a nextest filterset) and `skip` (the members whose tests do not run). A pull request runs the tests of the crates that own a changed file, of the crates that declare a read of it, and of every crate that depends on those by any dependency kind; the build setup, `paths`, a crate's own `Cargo.toml` or a non-documentation file outside the crates (`docs` adds documentation globs) runs every test, and documentation outside the crates alone runs none unless a crate declares a read of it. A documentation file inside a crate's directory, such as its README, selects that crate like any other file in it. The step's log lists the skipped crates and the reason. With `shard-members` (one line per test shard, as `gate.yml` takes it) it also writes `shards`, a JSON array of the shards that run. On a pull request it also writes the changed files it compared (the merge commit against its first parent, renames as a removal and an addition): `changed-files`, a JSON array, with `changed-files-count` and `changed-files-status` (`ok`; `truncated` when the array would pass 20,000 characters; `unknown` for other events, the label or a failed diff, with `[]`), so a later job need not fetch the merge parents itself; treat anything but `ok` as "run everything". Pass the filter to `cargo nextest run --workspace ... -E "$filter"`, so the build stays the whole workspace and only the run is narrowed. A crate whose build or tests read another crate's files declares them in its `Cargo.toml`:
 
   ```toml
   [package.metadata.craft]
