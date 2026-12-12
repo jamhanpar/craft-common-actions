@@ -432,7 +432,7 @@ def linux_package_paths(pkg_dir, version, *, app=None, formats=None):
     for entry in sorted(root.iterdir()):
         if entry.is_dir() and not entry.is_symlink():
             continue
-        n.require(n.NAME.fullmatch(entry.name) and any(f"-{version}-{os_name}-" in entry.name for os_name in ("linux", "freebsd")) and
+        n.require(n.NAME.fullmatch(entry.name) and any(f"-{version}-{os_name}-" in entry.name for os_name in ("linux", "freebsd", "web")) and
             entry.name.endswith(r.PACKAGE_SUPPORT_SUFFIXES), f"invalid Linux package {entry.name}")
         present[entry.name] = entry
     if formats is not None:
@@ -822,6 +822,9 @@ def main():
             n.require(args.platform in plat.SUPPORTED, "unsupported release-ref platform")
         if args.mode.startswith("main-"):
             n.require(args.platform, "exact producer platform required")
+            platforms = json.loads(env.get("NIGHTLY_PLATFORMS", "[]"))
+            n.require(isinstance(platforms, list), "expected a producer platform list")
+            registry = apps.macos_registry(registry, app_name(), platforms)
             repository = n.trusted_context(registry, app_name(), env)["repository"]
             api = pub.HTTPTransport(repository, env.get("GH_TOKEN", ""))
             plan, producer = unsigned_plan(api, registry, env)
@@ -863,6 +866,7 @@ def main():
             outputs(plan_outputs(plan, args.platform)); return
         n.require(args.source, "actual protected release checkout required")
         policy = source_policy(args.source, env)
+        registry = apps.macos_registry(registry, app_name(), r.policy_platforms(policy))
         n.require(policy["schema"] == r.LIVE_POLICY, "live release-ref signing requires policy v3")
         api = pub.HTTPTransport(policy["repository"], env.get("GH_TOKEN", "")); sonar = SonarTransport()
         if args.mode == "admit":

@@ -10,15 +10,15 @@ This repository unifies and eliminates duplicate CI/CD and release workflow defi
 
 ### 1. `release.yml`
 Full multi-platform release pipeline for Craft apps:
-- **macOS universal** (x86_64 + aarch64 universal bundle, DMG, CLI, Developer ID codesign & notarization). The job defaults to the paid-plan `macos-15-xlarge` runner; pass `macos-runner: macos-15` to use the free runner available to public repositories in a free organisation.
+- **macOS** (bundle, DMG, CLI, Developer ID codesign & notarization). Controlled by `macos-architectures` (JSON array of `aarch64`, `x86_64`, and/or `universal`; defaults to `'["universal"]'` so existing callers stay unchanged, and supports `'["aarch64","x86_64","universal"]'` or `'["aarch64","x86_64"]'`). Each listed architecture runs as its own job with its own Rust target and `release-macos-<arch>` cache key (during a 3-way bridge without `macos-split-build`, the `universal` leg still compiles both targets separately from the per-arch legs). The job defaults to the paid-plan `macos-15-xlarge` runner; pass `macos-runner: macos-15` to use the free runner available to public repositories in a free organisation. Pass `allow-fewer-assets: true` alongside `publish: true` when intentionally dropping release assets (such as the single transition release that removes `universal`), then remove it afterward.
 
 For large applications, `macos-split-build: true` compiles each architecture on a separate
-runner, then downloads both binaries into the universal signing job. This requires Cargo
+runner, then downloads the needed binaries into each macOS packaging/signing leg. This requires Cargo
 packages named after `app-name` and `app-name-cli`, and a macOS packaging script accepting
 `--skip-build`. Pass the Cargo features that script builds with as `macos-cargo-features`
 (for example `heif`); the compile jobs do not read the script. The release profile, embedded fonts, contributor snapshot and build identity
 are preserved. Compilation jobs receive no signing secrets; packaging still verifies
-architectures, signs, notarizes and verifies the resulting universal artifacts. A failed
+architectures, signs, notarizes and verifies the resulting artifacts. A failed
 architecture build prevents draft creation and publication. Other callers keep the existing
 single-job build by default.
 
@@ -994,7 +994,13 @@ compiled libraries and unit-test executables, so a change rebuilds only the crat
   deletes only after the cache list shows the new entry. When the save step was still running, the
   step deletes first, and a save that then lists no new entry leaves the branch with only the
   rolling entries that other runs saved after this run started. In either case only this step fails, so use "Re-run all jobs" to save the entry again. Run this step without `continue-on-error`,
-  so that "Re-run failed jobs" runs it again beside the re-run saving job. `watch-minutes` counts
+  so that "Re-run failed jobs" runs it again beside the re-run saving job. When the saving job is
+  not part of the re-run attempt, the latest earlier attempt that ran it decides the result: the
+  step passes when its save step succeeded and the cache list shows its exact entry, even if a
+  step before the save failed. If its exact entry is missing, an entry of `rolling-family` created
+  after its save step finished also counts, but only when no non-tolerated step before the save
+  failed. This fallback passes because the family holds a newer entry; it does not prove that the
+  earlier job wrote one. `watch-minutes` counts
   from the saving job's start, so give the caller job a `timeout-minutes` that also covers the
   wait before that job starts:
 
@@ -1432,6 +1438,25 @@ owner's permissions. Tags default to the branch name, the semver tag and `latest
 branch, and the `tags` input replaces those metadata-action rules. `timeout-minutes` (default 60)
 bounds each platform build; the manifest merge has its own 15-minute limit.
 
+## Download a nightly web build
+
+Apps with a working web packager can opt in by setting `web-packages: true` on
+the unsigned caller and adding `web` to `package_formats` in the protected
+Linux OpenPGP signer policy. Existing callers do not build or require web ZIPs.
+Set the caller’s `trunk-version` to the same version as its stable web workflow.
+Verify that the extracted site launches before enabling the format. The producer
+checks the archive paths and entry point, then includes any missing licence
+notices from the pinned craft-fonts checkout. Once enabled, the web ZIP is
+required for publication alongside the native assets.
+If web packaging fails, repair it and rerun the entire unsigned workflow so
+all required artifacts and attestations come from the same attempt.
+
+The app’s GitHub prerelease then includes `<app>-<nightly-version>-web-wasm32.zip`.
+Extract the ZIP and serve the directory containing `index.html` over HTTP.
+The release includes the ZIP’s detached `.asc` signature and its digest in
+`SHA256SUMS.txt`. Each app supplies `packaging/web/package.sh`, the same
+packager used for stable web releases.
+
 ## Composite Actions
 
 Individual actions are also available for composing custom pipelines:
@@ -1451,7 +1476,7 @@ Individual actions are also available for composing custom pipelines:
       packages: pkg-config libxkbcommon-dev libwayland-dev mesa-vulkan-drivers
   ```
 - `actions/configure-apt-mirrors`: Points the runner's Ubuntu archive sources at a mirror list that reaches beyond ubuntu.com, with the mirrors that answer first: the image's own mirrors (azure.archive, archive and security.ubuntu.com, or ports.ubuntu.com on arm), then `mirrors.edge.kernel.org` and `mirrors.dotsrc.org` (amd64) or `mirrors.dotsrc.org` and `ftp.tu-chemnitz.de` (arm). `install-apt-packages` runs it before every download attempt; run it before a plain `apt-get update`. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
-- `actions/install-riscv64-cross`: Installs Ubuntu ports RISC-V multiarch and cross-compilers. amd64 and riscv64 come from one pair of mirrors serving the same snapshot: Ubuntu's own (archive, security and ports.ubuntu.com), then `mirrors.dotsrc.org` for both, then `mirrors.edge.kernel.org` with `ftp.tu-chemnitz.de` (ports); the image's own Ubuntu sources are disabled in that job. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
+- `actions/install-riscv64-cross`: Installs Ubuntu ports RISC-V multiarch and cross-compilers. amd64 and riscv64 come from one pair of mirrors serving the same snapshot: Ubuntu's own (archive, security and ports.ubuntu.com), then `mirrors.dotsrc.org` for both, then `mirrors.edge.kernel.org` with `ftp.tu-chemnitz.de` (ports); the image's own Ubuntu sources are disabled in that job. Each Multi-Arch: same package installed on the runner is pinned to the newest version both architectures have when an upload has reached only one of them, which can move an installed package back a version. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
 - `actions/install-trunk`: Installs Trunk for WebAssembly builds.
 - `actions/draft-release`: Collects artifacts, signs the Linux packages when given `signing-key`, calculates (and signs) SHA256 checksums, and publishes/updates draft GitHub release.
 - `actions/import-signing-key`: Imports an ASCII-armored OpenPGP signing key into a private `GNUPGHOME` and exports `GNUPGHOME`, `SIGNING_FPR` and `SIGNING_PUBKEY`; an empty key does nothing.
