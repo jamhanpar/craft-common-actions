@@ -56,6 +56,15 @@ Every build job sets `VERSION`, `BUILD_DATE` and `BUILD_SHA`, and the app's own
 new app needs no change here; without that line it is `app-name` in capitals (`craft-anything`:
 `CRAFT_ANYTHING`).
 
+#### Release regression checks
+
+An app can set `macos-regression-manifest` to check its universal DMG before draft creation.
+GitHub Actions validates the catalog before building, runs the app's checks on the packaging
+worker, uploads the evidence, and verifies that the draft receives the tested DMG. The app
+owns its test cases and fixtures. The shared Python runner executes the cases, records the
+results, and makes the release decision. See [shared regression suites](docs/regression.md)
+for the local command and the reusable quick and release matrix workflows.
+
 #### Cutting a release
 
 `scripts/cut_release.py <owner/app>` cuts a release without a version-bump pull request, so a
@@ -1523,6 +1532,46 @@ Individual actions are also available for composing custom pipelines:
   The same step fails when a crate's sources name a path into another crate's directory (an `include!`/`include_str!`/`include_bytes!` or `#[path]` path, a `../` literal in a file that uses `CARGO_MANIFEST_DIR`, or a `../` literal that names a tracked file in a build script or test code, which Cargo runs from the crate's directory; test code is a file under `tests/` or `benches/`, a file with a `#[test]`, `#[cfg(test)]` or path-qualified test attribute such as `#[tokio::test]`, and the files that test roots and `#[cfg(test)] mod` declarations name; a read of the repository root is declared as `"."`) that `reads` does not cover, or a path to documentation outside every crate (`*.md`, `docs/`, `LICENSE*` and the `docs` globs) that `reads` does not cover, or when a declared path matches no tracked file. A change to a file in a root package runs every test, except documentation, which runs the root package's tests and the crates that declare reading it. A crate's sources include the files its `#[path]` modules and literal `include!` calls name, in any crate, and the files those name in turn. A crate whose tests read the files of every crate (a source audit that walks the tree from the root) sets `reads-every-member = true` in the same table; its own tests then run for a change in any crate (the crates that depend on it are not selected for that change), and the step does not check its reads of other member crates' files. Its reads of documentation outside every crate, and of the root package's documentation when the crate is not the root package, still need `reads` entries. The step cannot see such a walk, so the crate declares it by hand.
 - `actions/house-rules`: The check `house-rules.yml` runs. `source` is a checkout of craft-contrib with `main` history (refresh `origin/main` before checking; the local `main` ref is used only when `origin/main` is absent, never `HEAD`); `require-rust` applied only to the retired house-rules blocks and is ignored.
 - `actions/sonar-lcov`: The step `sonarcloud.yml` runs on `lcov.info` after either Rust coverage path. Records whose `SF:` paths name the same file once `..` is resolved (a source that two crates compile through `#[path]`) are merged into one, with line, function and branch counts summed and `LF`/`LH`, `FNF`/`FNH` and `BRF`/`BRH` recounted. Counts above 2147483647 are lowered to 2147483647. Other records are written back byte for byte. SonarCloud's Rust sensor keeps only one record per file and reports `Duplicate file`, and it reports `Number format error` for a count that does not fit a 32-bit integer and drops that line's coverage. A report it cannot parse fails the step and is left unchanged.
+
+### Verified release archives
+
+Add another tool by calling `actions/verified-tool-download` in an existing Linux job or composite.
+No central tool list needs updating. The action needs Bash, curl and GNU coreutils. On GitHub.com,
+the shared callers use `$/actions/verified-tool-download` to load it at their own commit
+(Actions Runner 2.336.0 or newer). Callers in other repositories use a full reviewed commit SHA.
+
+For example, to use the existing ast-grep Linux x86-64 pin, replace `REVIEWED_SHA` with the full
+commit SHA that contains the download action:
+
+```yaml
+- id: tool
+  uses: storytold/craft-common-actions/actions/verified-tool-download@REVIEWED_SHA
+  with:
+    tool: ast-grep
+    version: '0.50.0'
+    asset: app-x86_64-unknown-linux-gnu.zip
+    url: https://github.com/ast-grep/ast-grep/releases/download/0.50.0/app-x86_64-unknown-linux-gnu.zip
+    sha256: 0fd3f489639abb8465a914b74b8779171577582318d8a940d00399f59dba81c5
+- shell: bash
+  env:
+    ARCHIVE: ${{ steps.tool.outputs.archive }}
+  run: unzip -q "$ARCHIVE" ast-grep -d "$RUNNER_TEMP"
+```
+
+Keep the SHA-256 of the exact asset in reviewed source. The cache key includes the tool,
+version, asset, runner OS and architecture, digest, and the layout of the cache directory
+relative to the workspace. Runners with different absolute paths can share an archive when
+their relative layouts match. The action checks the digest on a restore
+and downloads from the official HTTPS URL on a miss or bad restore, with HTTPS redirects only.
+Set `retry-download: 'true'` to use packaging lint's bounded download retries. The caller owns
+extraction and installation. Trunk and actionlint overrides without a reviewed pin use their
+existing checksum downloads and bypass this cache.
+
+Caching is optional. The standard Actions cache uses the job's runtime authentication in the
+caller repository, so no extra secret is needed. Only pushes to that repository's default branch
+can save a verified archive. If the cache is unavailable, the official download still works.
+For runners that block egress, allow the release and redirect hosts plus the GitHub cache
+endpoints, as in [`packaging-lint.yml`](.github/workflows/packaging-lint.yml).
 
 ## Storytold Organization Hosting
 
