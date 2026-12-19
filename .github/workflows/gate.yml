@@ -288,6 +288,11 @@ on:
         type: number
         required: false
         default: 0
+      shard-gate-timeout-minutes:
+        description: "gate-timeout-minutes for the test shards only, which finish long before a cold build needs the whole limit; 0 (default) uses gate-timeout-minutes"
+        type: number
+        required: false
+        default: 0
       main-ci-interval-minutes:
         description: "On pushes to the default branch: the least time between the starts of two main CI runs of the calling workflow. One run works at a time and finishes; when it ends, the run for the newest tip starts, and runs for older commits end cancelled. The wait happens on a GitHub-hosted runner. 0 runs every push at once, as before"
         type: number
@@ -1025,11 +1030,27 @@ jobs:
           setup-command: ${{ inputs.setup-command }}
 
       - name: Download the test archive
+        id: archive-download
         if: matrix.part == 'shard' && inputs.archive-command != ''
+        timeout-minutes: 15
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
+        with: &gate-archive-download
           name: gate-archive-${{ matrix.os }}${{ inputs.shard-archives && format('-{0}', matrix.shard) || '' }}
           path: ${{ runner.temp }}/gate-archive
+
+      - name: Clear the failed download
+        if: matrix.part == 'shard' && inputs.archive-command != '' && steps.archive-download.outcome == 'failure'
+        shell: bash
+        env:
+          DIR: ${{ runner.temp }}/gate-archive
+        run: rm -rf -- "$DIR"
+
+      - name: Retry the test archive download
+        if: matrix.part == 'shard' && inputs.archive-command != '' && steps.archive-download.outcome == 'failure'
+        timeout-minutes: 15
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: *gate-archive-download
 
       - name: Archive path
         if: matrix.part == 'shard' && inputs.archive-command != ''
@@ -1065,7 +1086,7 @@ jobs:
             ${{ matrix.part == 'warm' && inputs.warm-command
             || matrix.part == 'shard' && (runner.os == 'Windows' && inputs.windows-shard-command != '' && inputs.windows-shard-command || inputs.shard-command)
             || runner.os == 'Windows' && inputs.windows-command != '' && inputs.windows-command || inputs.command }}
-          timeout-minutes: ${{ inputs.gate-timeout-minutes }}
+          timeout-minutes: ${{ matrix.part == 'shard' && inputs.shard-gate-timeout-minutes > 0 && inputs.shard-gate-timeout-minutes || inputs.gate-timeout-minutes }}
 
       # The marker is saved with the cache entry in rust-cache's post step, where the leg saves.
       - name: Record the cache commit
