@@ -407,7 +407,7 @@ class GateWorkflowTests(unittest.TestCase):
 
     def test_first_party_actions_share_reviewed_revision(self):
         expected = {'main-ci-turn', 'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge',
-                    'cache-prune'}
+                    'cache-prune', 'add-swap'}
         actual = set()
         prefix = 'storytold/craft-common-actions/actions/'
         for _, job in JOBS.items():
@@ -3354,6 +3354,24 @@ class TestSelectionTests(unittest.TestCase):
         return graph(selection=selection, event='pull_request', ref='x', select_tests=True, shard_members=self.MEMBERS,
                      **SHARDED, **call)
 
+    def test_select_runs_when_the_call_needs_selection_or_validation(self):
+        def selected(cancelled=False, turn_result='success', turn_run='true', **inputs):
+            context = caller(**inputs)
+            context['cancelled'] = cancelled
+            context['needs'] = {'main-ci-turn': {'result': turn_result, 'outputs': {'run': turn_run}}}
+            return Expression.truthy(Expression(context)(JOBS['select']['if']))
+
+        self.assertFalse(selected())
+        self.assertFalse(selected(select_os=''))
+        for inputs in (dict(select_os='["ubuntu-24.04"]'), dict(select_tests=True), dict(shard_members='app'),
+                       dict(test_shards=2), dict(archive_command='a'), dict(shard_archives=True),
+                       dict(add_swap=True), dict(warm_split=True)):
+            with self.subTest(inputs=inputs):
+                self.assertTrue(selected(**inputs))
+        self.assertFalse(selected(cancelled=True, add_swap=True))
+        self.assertFalse(selected(turn_result='cancelled', add_swap=True))
+        self.assertFalse(selected(turn_run='false', add_swap=True))
+
     def test_off_by_default_and_no_leg_gets_the_variables(self):
         legs = graph(**SHARDED)
         self.assertTrue(legs)
@@ -3896,6 +3914,38 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn("needs.build.result != 'failure'", JOBS['gate']['if'])
 
 
+class AddSwapTests(unittest.TestCase):
+    SWAP = 'storytold/craft-common-actions/actions/add-swap@main'
+
+    def test_no_job_adds_swap_by_default(self):
+        self.assertEqual((INPUTS['add-swap']['type'], INPUTS['add-swap']['default']), ('boolean', 'false'))
+        for _, name, _, steps in graph(**ARCHIVED):
+            self.assertNotIn('Add swap', [n for n, _, _ in steps], name)
+
+    def test_only_build_references_the_add_swap_action(self):
+        for job_id, job in JOBS.items():
+            with self.subTest(job=job_id):
+                uses = [step.get('uses') for step in job.get('steps', [])]
+                self.assertEqual(uses.count(self.SWAP), 1 if job_id == 'build' else 0)
+
+    def test_add_swap_requires_the_archive_build(self):
+        with self.assertRaisesRegex(AssertionError, 'add-swap needs archive-command'):
+            graph(add_swap=True)
+
+    def test_only_the_build_job_adds_swap_after_its_setup_and_before_the_archive(self):
+        legs = graph(add_swap=True, **ARCHIVED)
+        names = [n for n, _, _ in leg(legs, 'build (ubuntu-24.04)')]
+        self.assertEqual(names.count('Add swap'), 1)
+        self.assertLess(names.index('Add swap'), names.index('Build the test archive'))
+        # The setup restores the cache, so the swap file is sized from the space that is left.
+        steps = JOBS['build']['steps']
+        uses = [s.get('uses') for s in steps]
+        self.assertGreater(uses.index(self.SWAP), uses.index(SETUP_ACTION))
+        for _, name, _, steps in legs:
+            if not name.startswith('build '):
+                self.assertNotIn('Add swap', [n for n, _, _ in steps], name)
+
+
 SHARD_ARCHIVES = dict(ARCHIVED, shard_archives=True)
 
 
@@ -4006,7 +4056,7 @@ class MainCiTurnTests(unittest.TestCase):
 
     def test_a_superseded_main_run_runs_no_leg(self):
         # Every job must wait for the turn, or a superseded push still starts it on its runner. A
-        # newer push cancels a waiting turn, which leaves no outputs.
+        # turn replaced while still queued concludes cancelled and leaves no outputs.
         for call in self.CALLS:
             with self.subTest(call=sorted(call)):
                 self.assertTrue(graph(turn={'run': 'true'}, **call))
@@ -4026,7 +4076,7 @@ class MainCiTurnTests(unittest.TestCase):
             context['github'].update(workflow='CI', ref=f'refs/heads/{ref}', run_id=run_id)
             return Expression(context)(concurrency['group'].strip())
 
-        # A newer push cancels the older run's waiting turn...
+        # A newer push queues behind the older run's turn (replacing only a queued one)...
         self.assertEqual(group(1), group(2))
         # ...but never the turn of another gate call in the same run,
         self.assertNotEqual(group(1), group(1, os='["windows-latest"]'))
@@ -4034,6 +4084,12 @@ class MainCiTurnTests(unittest.TestCase):
         # nor anything in runs the turn does not apply to.
         self.assertNotEqual(group(1, event='pull_request', ref='1/merge'), group(2, event='pull_request', ref='1/merge'))
         self.assertNotEqual(group(1, main_ci_interval_minutes=0), group(2, main_ci_interval_minutes=0))
+
+    def test_neither_turn_entry_point_cancels_a_started_turn(self):
+        # A newer push may only replace a queued turn; cancelling a started one left nightly commits without CI.
+        standalone = yaml.load((ROOT / '.github/workflows/main-ci-turn.yml').read_text(), Loader=yaml.BaseLoader)
+        for job in (JOBS['main-ci-turn'], standalone['jobs']['turn']):
+            self.assertEqual(job['concurrency']['cancel-in-progress'], 'false')
 
     def test_a_run_given_its_turn_runs_what_a_run_without_one_runs(self):
         for call in self.CALLS:
