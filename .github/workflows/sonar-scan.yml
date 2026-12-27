@@ -10,9 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: sonarcloud-${{ github.ref }}
-  # A push to main publishes the analysis: never cancel one mid-scan. A newer push still
-  # replaces a queued one, so the latest commit is scanned and analyses arrive in order.
+  # Each push to main has its own group, so every main commit is scanned and none is superseded.
+  group: ${{ github.ref == 'refs/heads/main' && format('sonarcloud-main-{0}', github.sha) || format('sonarcloud-{0}', github.ref) }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:

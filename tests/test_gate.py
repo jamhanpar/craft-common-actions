@@ -4090,14 +4090,17 @@ class MainCiTurnTests(unittest.TestCase):
             context['github'].update(workflow='CI', ref=f'refs/heads/{ref}', run_id=run_id)
             return Expression(context)(concurrency['group'].strip())
 
-        # A newer push queues behind the older run's turn (replacing only a queued one)...
-        self.assertEqual(group(1), group(2))
+        turn = {'main_ci_interval_minutes': 30}
+        # With an interval, a newer push queues behind the older run's turn (replacing only a queued one)...
+        self.assertEqual(group(1, **turn), group(2, **turn))
         # ...but never the turn of another gate call in the same run,
-        self.assertNotEqual(group(1), group(1, os='["windows-latest"]'))
-        self.assertNotEqual(group(1), group(1, cache_name='wasm'))
+        self.assertNotEqual(group(1, **turn), group(1, os='["windows-latest"]', **turn))
+        self.assertNotEqual(group(1, **turn), group(1, cache_name='wasm', **turn))
         # nor anything in runs the turn does not apply to.
-        self.assertNotEqual(group(1, event='pull_request', ref='1/merge'), group(2, event='pull_request', ref='1/merge'))
+        self.assertNotEqual(group(1, event='pull_request', ref='1/merge', **turn), group(2, event='pull_request', ref='1/merge', **turn))
         self.assertNotEqual(group(1, main_ci_interval_minutes=0), group(2, main_ci_interval_minutes=0))
+        # The default (0) gives each push its own group, so no main commit is superseded.
+        self.assertNotEqual(group(1), group(2))
 
     def test_neither_turn_entry_point_cancels_a_started_turn(self):
         # A newer push may only replace a queued turn; cancelling a started one left nightly commits without CI.

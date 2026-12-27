@@ -77,7 +77,9 @@ jobs:
   validate:
     if: github.repository == format('storytold/{0}', inputs.app-name) && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/release' || github.ref == 'refs/heads/nightly-signer') && github.ref_type == 'branch'
     runs-on: windows-latest
-    timeout-minutes: 20
+    # Admission may wait up to 10 minutes for a late Sonar analysis of C (scripts/nightly_candidate.py),
+    # then still collect, download, check and revalidate.
+    timeout-minutes: 35
     permissions:
       contents: read
       actions: read

@@ -1202,13 +1202,16 @@ gate and export `CRAFT_PSD_CORPUS` through `$GITHUB_ENV`; a failed fetch stops t
 
 #### Main CI turn
 
-On a push to the default branch, a `main CI turn` job runs first, on `ubuntu-24.04`, and every other
+The turn is off by default (`main-ci-interval-minutes: 0`): every push to the default branch runs
+its whole CI at once and none is superseded, so every commit on main has a CI result. The nightly
+signer admits only a commit whose own main CI run succeeded, so a turn that skips commits leaves
+most nightlies without one. With a positive interval, on a push to the default branch, a `main CI turn` job runs first, on `ubuntu-24.04`, and every other
 job waits for it (actions/main-ci-turn):
 
 - One run of the calling workflow does its work at a time. It runs to the end; a newer push never
   cancels it.
 - When it ends, the run for the newest tip of the default branch starts, at least
-  `main-ci-interval-minutes` (default 30) after the previous start. A gate run counts as ended once
+  `main-ci-interval-minutes` after the previous start. A gate run counts as ended once
   every `gate (<os>)` job has its result and only `cache warm` legs are still running; those legs
   finish beside the next run. With `warm-split`, when the next run's warm legs restore the entry
   before these legs save theirs, the next run's `cache warm (<os>)` merge leg saves nothing.
@@ -1233,8 +1236,8 @@ job waits for it (actions/main-ci-turn):
 - When GitHub cannot be read, or after 300 minutes of waiting, the run starts anyway and the job
   summary says why.
 
-Pull requests, schedules and manual runs skip the turn and run as before. A repository picks its
-own spacing, or turns the turn off with 0:
+Pull requests, schedules and manual runs skip the turn and run as before. A repository that needs
+the turn anyway (runner capacity over a result for every commit) opts in with an interval:
 
 ```yaml
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
@@ -1256,6 +1259,7 @@ its own `key`:
 ```yaml
   turn:
     uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
+    with: { interval-minutes: 60 }
   test-without-heif:
     needs: turn
     if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' }}
@@ -1274,8 +1278,8 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run. Every push to main gets its own run, which the
-# gate's main CI turn lets work one at a time, skipping the ones a newer commit supersedes.
+# A newer push to a PR branch cancels its older run. Every push to main gets its own run and, with the
+# default main-ci-interval-minutes (0), tests its commit at once: no main commit is superseded.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -1490,6 +1494,26 @@ The caller owns triggers, concurrency and `packages: write`; a called workflow c
 owner's permissions. Tags default to the branch name, the semver tag and `latest` on the default
 branch, and the `tags` input replaces those metadata-action rules. `timeout-minutes` (default 60)
 bounds each platform build; the manifest merge has its own 15-minute limit.
+
+### 12. App-side jobs as shared workflows
+
+Jobs that an app used to write out in its own workflows. Each file's header comment has a caller
+example; the caller keeps its triggers, concurrency and the `if` that decides when the job runs.
+
+- `pr-lint.yml`: gate.yml's lint leg (`lint-command`) alone on one open pull request, from a
+  `workflow_dispatch` with the pull request's number. It lints the head merged with the newest base
+  and reports the result as a commit status (`status-context`, default `lint`) on the head.
+- `nightly-check.yml`: an app's Nightly packaging suites without a feed run: its Python suite,
+  `bash -n` and shellcheck of its nightly shell scripts, and its PowerShell suites on Windows.
+- `nightly-macos.yml`: builds the unsigned macOS Nightly (`packaging/macos/nightly.sh`) for
+  aarch64 and x86_64, checks it with `packaging/macos/nightly-verify.sh --expect unsigned` and keeps
+  the zip for seven days.
+- `cache-prune.yml`: `actions/cache-prune` after each main CI attempt; with `refill-workflow`, it
+  also starts that workflow on main when main has lost its cache entry (`refill-key-pattern`).
+- `cold-cache-clear.yml`: beside a nightly cold gate.yml run, deletes the old rolling crates entry
+  as the build starts saving its new one (`actions/cache-prune` `clear-rolling-on-save`).
+- `release-rpm-smoke.yml`: installs a release run's Linux RPMs on Fedora, Rocky Linux and openSUSE
+  (x86_64 and aarch64) under Xvfb and runs the caller's `check-script` in each container.
 
 ## Download a nightly web build
 
