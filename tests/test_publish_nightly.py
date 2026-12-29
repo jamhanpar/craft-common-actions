@@ -210,6 +210,24 @@ class PublisherTests(unittest.TestCase):
             api.upload = reset
             with self.assertRaises(n.InvalidNightly):
                 p.upload_asset(api, release, name, "UNUSED", *self.metadata[name], sleep=lambda s: None)
+            # A reply whose digest GitHub has not filled in yet waits for the draft's copy to settle.
+            api = FakeAPI(self.ident, self.metadata); size, digest = self.metadata[name]; reads = []
+            pending = {"name": name, "size": size, "state": "uploaded", "digest": None}
+            def pending_upload(*args): api.assets.append(dict(pending)); return dict(pending)
+            def settle(method, suffix, data=None):
+                reads.append(suffix)
+                if len(reads) == 2: api.assets[0]["digest"] = "sha256:" + digest
+                return api.assets
+            api.upload = pending_upload; api.request = settle
+            p.upload_asset(api, release, name, "UNUSED", size, digest, sleep=lambda s: None)
+            self.assertEqual(len(api.assets), 1)
+            # A digest that is present but different refuses at once, with no second upload.
+            api = FakeAPI(self.ident, self.metadata); uploads = []
+            def wrong(*args): uploads.append(args); return {**pending, "digest": "sha256:" + "0" * 64}
+            api.upload = wrong
+            with self.assertRaises(n.InvalidNightly):
+                p.upload_asset(api, release, name, "UNUSED", size, digest, sleep=lambda s: None)
+            self.assertEqual(len(uploads), 1)
             # A client error is not a lost reply: no retry.
             api = FakeAPI(self.ident, self.metadata); calls = []
             def denied(*args): calls.append(args); raise p.APIError(422)
@@ -217,6 +235,22 @@ class PublisherTests(unittest.TestCase):
             with self.assertRaises(p.APIError):
                 p.upload_asset(api, release, name, "UNUSED", *self.metadata[name], sleep=lambda s: None)
             self.assertEqual(len(calls), 1)
+
+    def test_just_created_tag_is_read_again_only_after_404(self):
+        replies = [p.APIError(404), p.APIError(404), {"ok": 1}]
+        api = types.SimpleNamespace(calls=[])
+        def request(method, suffix, data=None):
+            api.calls.append((method, suffix)); reply = replies.pop(0)
+            if isinstance(reply, Exception): raise reply
+            return reply
+        api.request = request
+        self.assertEqual(p.read_new_ref(api, "t", sleep=lambda s: None), {"ok": 1})
+        self.assertEqual(api.calls, [("GET", "/git/ref/tags/t")] * 3)
+        replies[:] = [p.APIError(404)] * p.REF_READS
+        with self.assertRaises(p.APIError): p.read_new_ref(api, "t", sleep=lambda s: None)
+        replies[:] = [p.APIError(500)]; api.calls.clear()
+        with self.assertRaises(p.APIError): p.read_new_ref(api, "t", sleep=lambda s: None)
+        self.assertEqual(len(api.calls), 1)
 
     def test_digest_or_asset_set_or_returned_source_mismatch_does_not_publish(self):
         for field in ("bad_digest", "extra", "wrong_source"):
